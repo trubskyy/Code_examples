@@ -149,7 +149,6 @@ USER_ONLY = {
 # check says so in its notes, and the edit hook asks before a config file that sets them changes.
 RELAXING = {"llm_gateway": ("exempt_paths", "allowed_hosts"), "secrets": ("allow_paths",),
             "exposure": ("allowed_data_paths",), "licenses": ("exceptions",)}
-CONFIG_FILES = ("dsguard.toml", "pyproject.toml")
 
 
 def _project_layer(layer: dict) -> dict:
@@ -182,11 +181,21 @@ def load_config(root: Path) -> dict:
             tool = tomllib.loads(pyproject.read_text()).get("tool", {})
         except tomllib.TOMLDecodeError:
             tool = {}
-        _deep_merge(config, _project_layer(tool.get("dsguard", {})))
+        _deep_merge(config, _record_relaxations(config, _project_layer(tool.get("dsguard", {}))))
     local = root / "dsguard.toml"
     if local.is_file():
-        _deep_merge(config, _project_layer(tomllib.loads(local.read_text())))
+        _deep_merge(config, _record_relaxations(config, _project_layer(tomllib.loads(local.read_text()))))
     return config
+
+
+def _record_relaxations(config: dict, layer: dict) -> dict:
+    """Note the RELAXING keys a project layer sets, so checks can name them (user policy isn't noted)."""
+    found = config.setdefault("_project_relaxations", {})
+    for section, keys in RELAXING.items():
+        for key in keys:
+            if isinstance(layer.get(section), dict) and layer[section].get(key):
+                found.setdefault(section, {})[key] = layer[section][key]
+    return layer
 
 
 def match_any(rel: str, patterns: list[str]) -> bool:
@@ -375,9 +384,10 @@ class Context:
 
 
 def relaxed_note(config: dict, section: str) -> str | None:
-    """Say when config exempts paths or hosts from this check, so a relaxed check is visible."""
-    parts = [f"{key} = {config[section][key]}" for key in RELAXING.get(section, ()) if config[section].get(key)]
-    return f"config relaxes this check: {'; '.join(parts)}" if parts else None
+    """Say when the project's own config exempts paths or hosts from this check, so it is visible."""
+    relaxed = config.get("_project_relaxations", {}).get(section, {})
+    parts = [f"{key} = {value}" for key, value in relaxed.items()]
+    return f"project config relaxes this check: {'; '.join(parts)}" if parts else None
 
 
 def _scope_paths(root: Path, paths: list[str]) -> list[str]:

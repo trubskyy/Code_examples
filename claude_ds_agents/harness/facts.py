@@ -32,7 +32,7 @@ MONTHS = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
 # ("in 2024", "March 2025", "FY2024", "2023-2024"); otherwise "2000 customers" is a number like any other.
 YEAR = rf"(?:\b(?:in|since|by|from|until|till|through|during|of|before|after|end of|early|mid|late|q[1-4]|h[12]|{MONTHS})\s+|\bFY\s?)(?:19|20)\d{{2}}\b|\b(?:19|20)\d{{2}}\s*[-–]\s*(?:19|20)\d{{2}}\b"
 DATE = re.compile(rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b|{YEAR}|\b\d{{1,2}}:\d{{2}}\b|\bQ[1-4]\b|\bH[12]\b|\bv\d+(?:\.\d+)*\b", re.I)
-MINUS = {"\u2212": "-", "\u2013": "-"}
+MINUS = {"\u2212": "-"}  # the Unicode minus sign NUMBER accepts
 SCALE = {"k": 1e3, "K": 1e3, "M": 1e6, "bn": 1e9, "%": 0.01, "pp": 0.01}
 MAX_GENERIC = 400
 

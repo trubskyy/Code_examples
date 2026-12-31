@@ -54,7 +54,7 @@ def test_relaxing_project_config_is_visible_and_needs_a_person(tmp_path):
     root = make_repo(tmp_path / "p", {"dsguard.toml": "[llm_gateway]\nexempt_paths = ['vendor/**']\n", "a.py": "x = 1\n"})
     ctx = core.build_context(root)
     from dsguard import gateway
-    assert any("config relaxes this check" in n for n in gateway.run(ctx).notes)
+    assert any("project config relaxes this check" in n for n in gateway.run(ctx).notes)
     write = {"tool_name": "Write", "cwd": str(root),
              "tool_input": {"file_path": str(root / "dsguard.toml"), "content": "[llm_gateway]\nexempt_paths=['**']\n"}}
     assert hook(write) == "ask"
@@ -121,8 +121,11 @@ def test_scoped_runs_skip_gitleaks_and_history_leaks_only_warn(tmp_path, monkeyp
             return real_run(cmd, **kwargs)
         calls.append(cmd)
         report = cmd[cmd.index("--report-path") + 1]
-        Path(report).write_text(json.dumps([{"RuleID": "aws", "File": "old.py", "StartLine": 1, "Commit": "abc12345"},
-                                            {"RuleID": "aws", "File": "a.py", "StartLine": 1}]))
+        in_files = [{"RuleID": "aws", "File": "a.py", "StartLine": 1}]
+        # With history gitleaks tags every finding with a commit, including one still in the files.
+        history = [{"RuleID": "aws", "File": "old.py", "StartLine": 1, "Commit": "abc12345"},
+                   {"RuleID": "aws", "File": "a.py", "StartLine": 1, "Commit": "def67890"}]
+        Path(report).write_text(json.dumps(in_files if "--no-git" in cmd else history))
         return SimpleNamespace(stderr="")
 
     monkeypatch.setattr(secrets.subprocess, "run", fake_run)
@@ -239,3 +242,10 @@ def test_model_identify_reads_only_what_it_needs(tmp_path, monkeypatch):
     assert model_loader.identify(path)["format"] == "pickle"
     assert os.path.getsize(path) > model_loader.PICKLE_SCAN_BYTES
     assert date.today()  # keep imports used
+
+
+def test_user_policy_is_not_reported_as_a_relaxation(tmp_path):
+    root = make_repo(tmp_path / "p", {"a.py": "x = 1\n"})
+    core.USER_CONFIG.write_text("[llm_gateway]\nallowed_hosts = ['gw.corp.internal']\nexempt_paths = ['gw/**']\n")
+    from dsguard import gateway
+    assert not [n for n in gateway.run(core.build_context(root)).notes if "relaxes" in n]
