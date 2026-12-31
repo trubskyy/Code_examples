@@ -27,8 +27,13 @@ from pathlib import Path
 
 NUMBER = re.compile(r"(?<![\w.])([-+−]?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?\s*(%|pp|k|K|M|bn|x|×)?(?![\w])")
 CITATION = re.compile(r"\[(F\d+(?:\s*,\s*F\d+)*)\]")
-DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b(19|20)\d{2}\b|\b\d{1,2}:\d{2}\b|\bQ[1-4]\b|\bH[12]\b|\bv\d+(\.\d+)*\b")
-SCALE = {"k": 1e3, "K": 1e3, "M": 1e6, "bn": 1e9}
+MONTHS = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+# Dates, times and versions need no citation. A bare 19xx/20xx counts as a year only where the words say so
+# ("in 2024", "March 2025", "FY2024", "2023-2024"); otherwise "2000 customers" is a number like any other.
+YEAR = rf"(?:\b(?:in|since|by|from|until|till|through|during|of|before|after|end of|early|mid|late|q[1-4]|h[12]|{MONTHS})\s+|\bFY\s?)(?:19|20)\d{{2}}\b|\b(?:19|20)\d{{2}}\s*[-–]\s*(?:19|20)\d{{2}}\b"
+DATE = re.compile(rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b|{YEAR}|\b\d{{1,2}}:\d{{2}}\b|\bQ[1-4]\b|\bH[12]\b|\bv\d+(?:\.\d+)*\b", re.I)
+MINUS = {"\u2212": "-", "\u2013": "-"}
+SCALE = {"k": 1e3, "K": 1e3, "M": 1e6, "bn": 1e9, "%": 0.01, "pp": 0.01}
 MAX_GENERIC = 400
 
 
@@ -46,9 +51,14 @@ def flatten(value, path=""):
         yield path, value
 
 
+def _value(sign: str, whole: str, frac: str) -> float:
+    return float(MINUS.get(sign, sign) + whole.replace(",", "") + (f".{frac}" if frac else ""))
+
+
 def numbers_in(text: str) -> list[float]:
-    return [float((sign or "") + whole.replace(",", "") + (f".{frac}" if frac else ""))
-            for sign, whole, frac, _ in NUMBER.findall(str(text))]
+    """Numbers in a text fact, in base units: '$2.3M' -> 2300000.0, '7.1%' -> 0.071, '−0.3' -> -0.3."""
+    return [_value(sign, whole, frac) * SCALE.get(unit or "", 1.0)
+            for sign, whole, frac, unit in NUMBER.findall(str(text))]
 
 
 def detect(report: dict) -> str:
@@ -168,16 +178,19 @@ def cmd_collect(args) -> int:
     return 0
 
 
-def matches(written: float, decimals: int, unit: str | None, fact_values: list[float]) -> bool:
-    """True if a written number is the displayed form of any fact value (allowing %, pp, k/M, sign words)."""
+def matches(written: float, decimals: int, unit: str | None, fact_values: list[float], signed: bool = False) -> bool:
+    """True if a written number is the displayed form of a fact value.
+
+    Fact values are in base units (0.071 for 7.1%), and % / pp also accept a fact that is already a
+    percentage (7.1). With an explicit sign (signed=True) the sign must agree; an unsigned number may
+    state a negative fact's size ("fell by 5%" for -0.05), never the reverse."""
     tol = 0.5 * 10 ** (-decimals) + 1e-9
-    scale = SCALE.get(unit or "", 1.0)
+    scale = 1.0 if unit in ("%", "pp") else SCALE.get(unit or "", 1.0)
     for v in fact_values:
-        candidates = [v, abs(v)]
-        if unit in ("%", "pp"):
-            candidates += [v * 100, abs(v) * 100]
+        candidates = [v * 100, v] if unit in ("%", "pp") else [v]
         for c in candidates:
-            if abs(c / scale - written) <= tol or abs(c / scale - abs(written)) <= tol:
+            shown = c / scale
+            if abs(shown - written) <= tol or (not signed and written >= 0 and abs(abs(shown) - written) <= tol):
                 return True
     return False
 
@@ -219,10 +232,10 @@ def verify(text: str, facts: dict[str, dict]) -> list[str]:
                 values += ([fact["value"]] if isinstance(fact.get("value"), (int, float)) else []) + fact.get("values", [])
         for m in found:
             sign, whole, frac, unit = m.groups()
-            written = float(whole.replace(",", "") + (f".{frac}" if frac else ""))
+            written = _value(sign, whole, frac)
             if unit in ("x", "×"):
                 continue  # ratios like 2x are derived; cite the facts but do not require an exact match
-            if not matches(written, len(frac or ""), unit, values):
+            if not matches(written, len(frac or ""), unit, values, signed=bool(sign)):
                 problems.append(f"line {lineno}: {m.group(0).strip()!r} does not match cited {', '.join(cited)}")
     return problems
 

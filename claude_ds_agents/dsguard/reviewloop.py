@@ -123,9 +123,18 @@ def start(root: Path, base: str, max_rounds: int | None = None) -> dict:
         _archive(root, branch)
     state = {"branch": branch, "base": base, "started": _now(), "status": "active", "decision": None,
              "max_rounds": max_rounds or cfg["max_rounds"], "block_on": cfg["block_on"],
-             "reviewer_model": cfg["reviewer_model"], "rounds": [], "findings": {}, "approved_head": None}
+             "reviewer_model": cfg["reviewer_model"], "rounds": [], "findings": {}, "approved_head": None,
+             # Pinned now: the author can edit the project's config, and must not swap the tests mid-loop.
+             "test_command": _test_command(root)}
     save_state(root, state)
     return state
+
+
+def _test_command(root: Path) -> str | None:
+    from . import daybook  # local import: daybook imports core only
+
+    cfg = load_config(root)
+    return cfg["review_loop"]["test_command"] or daybook.detect_tests(root, daybook.discover_files(root), cfg["daybook"])
 
 
 def _require_active(root: Path) -> dict:
@@ -143,13 +152,10 @@ def _require_active(root: Path) -> dict:
 
 def gate(root: Path) -> dict:
     """Deterministic checks before a review round: dsguard on the diff plus the project's tests."""
-    from . import daybook  # local import: daybook imports core only
-
     state = _require_active(root)
     # Until this run finishes, the last gate is a failed one: a crash must not leave an older pass standing.
     state.setdefault("gates", []).append({"at": _now(), "head": None, "passed": False})
     save_state(root, state)
-    cfg = load_config(root)
     # What is tested must be what is approved: pin HEAD and require the tree to equal it, first.
     head = _head(root)
     dirty = git(root, "status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude).dsguard")
@@ -168,7 +174,11 @@ def gate(root: Path) -> dict:
         blocks.append("git status failed")
     elif dirty.strip():
         blocks.append("working tree differs from HEAD; commit, ignore or stash first:\n" + dirty.rstrip()[:1000])
-    tests = cfg["review_loop"]["test_command"] or daybook.detect_tests(root, daybook.discover_files(root), cfg["daybook"])
+    tests_now = _test_command(root)
+    tests = state.get("test_command", tests_now)
+    if tests_now != tests:
+        blocks.append(f"the test command changed since the loop started ({tests!r} -> {tests_now!r}); "
+                      "a person decides whether to restart the loop with it")
     test_result = {"command": tests, "passed": None, "tail": ""}
     if tests:
         proc = subprocess.run(tests, shell=True, cwd=root, capture_output=True, text=True, errors="replace",
@@ -354,6 +364,9 @@ def decide(state: dict) -> dict:
             return out("ESCALATE", f"no blocking findings left, but {len(deferred)} deferred to a person: {', '.join(deferred)}")
         if current["verdict"] == "approve":
             return out("DONE", "reviewer approves and no blocking finding is open")
+        if current["round"] >= state["max_rounds"]:
+            return out("ESCALATE", f"round limit ({state['max_rounds']}) reached: nothing is blocking, "
+                                   "but the reviewer still won't approve")
         return out("CONTINUE", "no blocking finding open but the reviewer has not approved; address its remaining points")
     for fid, f in state["findings"].items():
         if f.get("reopened", 0) >= 2:
@@ -361,7 +374,11 @@ def decide(state: dict) -> dict:
         rejected = [r for r in f.get("dispute_rulings", []) if r["ruling"] == "reject_dispute"]
         if len(rejected) >= 2 and f["status"] == "open":
             return out("ESCALATE", f"author and reviewer disagree on {fid} after two rounds: {f['title']}")
-    if len(rounds) >= 2 and set(rounds[-2]["blocking_open"]) == set(current["blocking_open"]) and not current["events"]["resolved"]:
+    # A ruling on a disputed finding is progress: the "rejected twice" rule above decides those.
+    ruled = {fid for fid in blocking
+             if any(r["round"] == current["round"] for r in state["findings"][fid].get("dispute_rulings", []))}
+    if (len(rounds) >= 2 and set(rounds[-2]["blocking_open"]) == set(current["blocking_open"])
+            and not current["events"]["resolved"] and not ruled):
         return out("ESCALATE", "no progress: the same blocking findings are open as last round")
     if len(rounds) >= 3 and len(rounds[-3]["blocking_open"]) < len(rounds[-2]["blocking_open"]) < len(current["blocking_open"]):
         return out("ESCALATE", "blocking findings grew two rounds running: fixes are introducing new problems")

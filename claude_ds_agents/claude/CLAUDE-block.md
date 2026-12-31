@@ -26,5 +26,6 @@ project is open; nothing about it is specific to one repository.
   daily plans). `dsguard day status` says where it is.
 - **Project memory**: when starting work in a project, read the last entry of its story
   (path from `dsguard day status`) for context, if one exists.
-- Per-project settings live in the project's `dsguard.toml`; reports and scratch go in its
+- Per-project settings live in the project's `dsguard.toml`. Don't edit it to get past a check:
+  the hook asks the user first, and keys that switch a guard off only work in the user's config; reports and scratch go in its
   self-ignoring `.dsguard/` folder.

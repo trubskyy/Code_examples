@@ -11,7 +11,7 @@ import tempfile
 from collections import Counter
 from pathlib import PurePosixPath
 
-from .core import CheckResult, Context, match_any
+from .core import CheckResult, Context, match_any, relaxed_note
 
 PATTERNS = [
     ("private-key", "block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----")),
@@ -88,6 +88,11 @@ def _gitleaks(ctx: Context, result: CheckResult) -> None:
     if not exe:
         result.notes.append("gitleaks not installed: git history was not scanned (builtin patterns only)")
         return
+    if ctx.scope != "all":
+        # A commit or diff check must judge what is being committed, not every commit ever made:
+        # an old leak in history would otherwise block each commit, and the scan costs seconds to minutes.
+        result.notes.append("gitleaks runs on full checks only; builtin patterns checked the files in scope")
+        return
     history = ctx.config["secrets"]["scan_history"] and ctx.tracked is not None
     with tempfile.TemporaryDirectory() as tmp:
         report = f"{tmp}/report.json"
@@ -104,14 +109,18 @@ def _gitleaks(ctx: Context, result: CheckResult) -> None:
             return
     for leak in leaks:
         commit = leak.get("Commit", "")
-        where = f" (in commit {commit[:8]})" if commit else ""
-        result.add(f"gitleaks:{leak.get('RuleID', 'secret')}", "block", leak.get("File", "?"),
-                   f"secret detected{where}; rotate it, then purge history", leak.get("StartLine"))
+        if commit:  # in history: rotate it; it can't be fixed by changing the files being committed
+            result.add(f"gitleaks:{leak.get('RuleID', 'secret')}", "warn", leak.get("File", "?"),
+                       f"secret in git history (commit {commit[:8]}); rotate it, then purge history", leak.get("StartLine"))
+        else:
+            result.add(f"gitleaks:{leak.get('RuleID', 'secret')}", "block", leak.get("File", "?"),
+                       "secret detected; remove it and rotate it", leak.get("StartLine"))
 
 
 def run(ctx: Context) -> CheckResult:
     result = CheckResult("secrets")
     allow = ctx.config["secrets"]["allow_paths"]
+    result.notes += [n for n in (relaxed_note(ctx.config, "secrets"),) if n]
     for rel in ctx.files:
         if match_any(rel, allow):
             continue
@@ -124,5 +133,8 @@ def run(ctx: Context) -> CheckResult:
             continue
         for rule, severity, line, detail in scan_text(text):
             result.add(rule, severity, rel, f"possible secret {detail}", line)
+    skipped = ctx.skipped_note([f for f in ctx.files if not match_any(f, allow)])
+    if skipped:
+        result.notes.append(skipped)
     _gitleaks(ctx, result)
     return result

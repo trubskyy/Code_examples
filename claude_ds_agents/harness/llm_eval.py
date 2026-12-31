@@ -36,7 +36,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-STATE = Path(".dsguard")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from dsguard.core import find_root, project_state_dir, user_cache_dir  # noqa: E402  (stdlib only)
 
 
 def load_callable(spec: str):
@@ -193,6 +194,9 @@ def summarize(results: list[dict], price_in: float, price_out: float) -> dict:
     repeated = [r for r in results if len(r["attempts"]) > 1]
     if repeated:
         summary["consistency"] = sum(r["consistent"] for r in repeated) / len(repeated)
+    judge_errors = sum(1 for r in results if r.get("judge_error"))
+    if judge_errors:
+        summary["judge_errors"] = judge_errors
     judged = [r for r in results if r.get("judge_score") is not None]
     if judged:
         summary["judge_mean"] = statistics.mean(r["judge_score"] for r in judged)
@@ -249,11 +253,8 @@ def cmd_run(args) -> int:
     cases = load_cases(args.cases)
     fn = load_callable(args.target)
     judge = load_callable(args.judge) if args.judge else None
-    cache_dir = None if args.no_cache else STATE / "llm_cache"
-    if cache_dir:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        if not (STATE / ".gitignore").exists():
-            (STATE / ".gitignore").write_text("*\n")
+    # In ~/.claude, not the repo: a cached answer is trusted as the model's output.
+    cache_dir = None if args.no_cache else user_cache_dir(find_root(Path.cwd()), "llm_cache")
 
     def evaluate(case: dict) -> dict:
         attempts = [call_target(fn, args.target, case, cache_dir, args.version, k) for k in range(args.repeat)]
@@ -274,9 +275,13 @@ def cmd_run(args) -> int:
             "output": first["output"],
         }
         if judge and first["error"] is None:
-            verdict = judge(case, first["output"])
-            record["judge_score"] = float(verdict["score"] if isinstance(verdict, dict) else verdict)
-            record["judge_reason"] = verdict.get("reason") if isinstance(verdict, dict) else None
+            try:
+                verdict = judge(case, first["output"])
+                record["judge_score"] = float(verdict["score"] if isinstance(verdict, dict) else verdict)
+                record["judge_reason"] = verdict.get("reason") if isinstance(verdict, dict) else None
+            except Exception as exc:  # one bad judgement must not discard the run's paid-for outputs
+                record["judge_score"] = None
+                record["judge_error"] = f"{type(exc).__name__}: {exc}"
         return record
 
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -287,7 +292,7 @@ def cmd_run(args) -> int:
     diff = compare(json.loads(Path(args.baseline).read_text()), run) if args.baseline else None
     if diff:
         run["baseline"] = {"path": args.baseline, **diff}
-    out = STATE / "evals"
+    out = project_state_dir() / "evals"
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{run['name']}.json"
     path.write_text(json.dumps(run, indent=2, default=str))

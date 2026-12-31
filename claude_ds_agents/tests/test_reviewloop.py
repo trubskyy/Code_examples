@@ -11,6 +11,7 @@ import pytest
 TOOLKIT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
+from dsguard import core  # noqa: E402
 from dsguard import reviewloop as rl  # noqa: E402
 
 
@@ -169,10 +170,18 @@ def test_round_limit_and_deferred_escalate(repo):
 def test_gate_runs_tests_and_dsguard(repo):
     rl.start(repo, "main")
     assert rl.gate(repo)["passed"]
+    # The test command is pinned at start: changing it mid-loop blocks, and doesn't run the new one.
     (repo / "dsguard.toml").write_text((repo / "dsguard.toml").read_text().replace('"true"', '"false"'))
+    git(repo, "commit", "-qam", "swap tests")
+    result = rl.gate(repo)
+    assert not result["passed"] and result["tests"]["passed"] is True
+    assert any("test command changed" in b for b in result["dsguard_blocks"])
+    rl.restart(repo, "main")                      # a person accepts the new command: it now fails
     result = rl.gate(repo)
     assert not result["passed"] and result["tests"]["passed"] is False
     (repo / "dsguard.toml").write_text((repo / "dsguard.toml").read_text().replace('"false"', '"true"'))
+    git(repo, "commit", "-qam", "tests back")
+    rl.restart(repo, "main")
     (repo / "leak.py").write_text('k = "' + "AKIA" + "Q" * 16 + '"\n')
     git(repo, "add", "leak.py")
     git(repo, "commit", "-qm", "leak")
@@ -180,15 +189,16 @@ def test_gate_runs_tests_and_dsguard(repo):
     assert not result["passed"] and any("secrets" in b for b in result["dsguard_blocks"])
 
 
-def _enforce(repo):
-    cfg = (repo / "dsguard.toml").read_text()
-    (repo / "dsguard.toml").write_text(cfg.replace('test_command = "true"', 'test_command = "true"\nenforce_on_push = true'))
-    git(repo, "commit", "-qam", "enforce")          # the gate needs a clean tree
+def _enforce(home=None):
+    # User config only: a project's own dsguard.toml can't switch push enforcement on or off.
+    for config in [core.USER_CONFIG] + ([home / ".claude" / "dsguard.toml"] if home else []):
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("[review_loop]\nenforce_on_push = true\n")
 
 
 def test_check_push_enforcement(repo):
     assert rl.check_push(repo) == (True, "not enforced")
-    _enforce(repo)
+    _enforce()
     ok, why = rl.check_push(repo)
     assert not ok and "not been through" in why
     rl.start(repo, "main")
@@ -200,7 +210,7 @@ def test_check_push_enforcement(repo):
 
 
 def test_pre_push_hook_blocks_unapproved_commits(repo, tmp_path):
-    _enforce(repo)
+    _enforce(tmp_path / "home")  # the hook runs with this HOME
     remote = tmp_path / "remote.git"
     subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
     env = os.environ | {"DSGUARD_BIN": str(TOOLKIT / "bin" / "dsguard"), "HOME": str(tmp_path / "home"),

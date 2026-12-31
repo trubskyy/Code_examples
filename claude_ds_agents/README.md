@@ -50,7 +50,7 @@ How the pieces fit is described in [ARCHITECTURE.md](ARCHITECTURE.md).
 | | |
 |---|---|
 | **Built** | 12 agents, 4 commands, 2 skills (start/end of day), 11 `dsguard` checks plus 6 tools (including the review-loop referee), 6 harness scripts, the edit-time hook, the pre-commit hook, the scheduler wrapper, the installer |
-| **Verified** | 94 tests. The 3 model-loader framework tests pass with sklearn, LightGBM and XGBoost installed and skip without them; PyTorch skips (unverified). CLI runs end to end on synthetic data; installer install/uninstall (CLAUDE.md block, global git hooks) in a throwaway home; the commit dispatcher in throwaway repos; the edit hook against sample tool calls. |
+| **Verified** | 408 tests (404 run without the ML libraries). The model-loader framework tests pass with sklearn, LightGBM and XGBoost installed and skip without them; PyTorch skips (unverified). CLI runs end to end on synthetic data; installer install/uninstall (CLAUDE.md block, global git hooks) in a throwaway home; the commit dispatcher in throwaway repos; the edit hook against sample tool calls. |
 | **Not yet verified** | PyTorch model loading (implemented; PyTorch downloads were blocked in the build environment). Agents, commands and skills, including a full `/ds-review-loop` with a live reviewer model, haven't been run inside a live Claude Code session. Windows: never tested (see Next steps). |
 | **Waiting on the work machine** | Gateway adoption and SQL Server table list, both via `/ds-setup`. Which reviewer model the gateway offers (Fable, otherwise Opus). License policy (report-only until you set `block_families`). |
 | **Next** | Windows-ready installer, a first live review loop, then `stats-reviewer` (A/B tests) and `team-pr-reviewer` (see the end of this file) |
@@ -147,7 +147,7 @@ repository, any language, with or without git. The current folder decides the pr
 | Concern | Script decides (`dsguard` / `harness/` / hooks) | Agent judges |
 |---|---|---|
 | **LLM gateway** | Provider SDK imports, provider hosts, clients without a gateway `base_url`, provider key env vars; hook denies at edit time | Indirect bypasses, whether the data sent is cleared for the gateway |
-| **Secrets** | Token patterns, high-entropy assignments, credential files, gitleaks history; values masked | Fallback defaults, secrets printed in notebooks |
+| **Secrets** | Token patterns, high-entropy assignments, credential files, gitleaks on full runs (history leaks are warnings to rotate, so they can't block every commit); values masked | Fallback defaults, secrets printed in notebooks |
 | **Data exposure** | Data/model files in git, notebook outputs, PII (email, SSN, Luhn-valid cards), open network binds, `share=True` | Whether outputs are sensitive, logging of prompts and responses |
 | **Code security** | Unsafe deserialization, `eval`, `shell=True`, `verify=False`, `trust_remote_code`; bandit | Exploitability in context |
 | **Licenses** | *Always free* vs *potential issues* (weak copyleft, unknown, strong copyleft, network copyleft, restricted), with the obligation in plain English; report-only until `block_families` is set | Model/dataset card terms |
@@ -223,8 +223,14 @@ tools and saves a triage note under `.dsguard/drift/`.
 ## Configuration
 
 `~/.claude/dsguard.toml` is your policy file (copied from `dsguard.example.toml` at install).
-Projects can override it with `./dsguard.toml` or `[tool.dsguard]` in `pyproject.toml`. Key
-sections:
+Projects can override it with `./dsguard.toml` or `[tool.dsguard]` in `pyproject.toml`. There are
+two limits:
+- **Keys that would switch a guard off are yours alone** (push enforcement, the review loop's
+  limits, `block_families` and a few more). A project's file can't set them.
+- **The edit hook asks you before any change to dsguard's settings files.** Project settings that
+  relax a check, such as `exempt_paths`, are named in every report.
+
+Key sections:
 - **`[llm_gateway]`**: mode, gateway hosts, exempt paths. Filled in by `/ds-setup`.
 - **`[sql]`**: `dialect = "tsql"`, `partitioned_tables`.
 - **`[licenses]`**: `block_families`, `exceptions`.
@@ -246,7 +252,7 @@ claude_ds_agents/
   claude/      CLAUDE-block.md (managed block for ~/.claude/CLAUDE.md)
   git-hooks/   pre-commit (per repo), global/ (machine-wide dispatcher + stubs for client and server hooks)
   bin/         dsguard launcher, ds-monitor scheduler wrapper
-  tests/       94 tests
+  tests/       408 tests
 ```
 
 ## Tests

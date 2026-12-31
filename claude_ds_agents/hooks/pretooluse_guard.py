@@ -21,6 +21,22 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 RECURSIVE_RM = re.compile(r"(^|[;&|]\s*|\s)(sudo\s+)?rm\s+(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b")
+# File contents a shell command writes: heredoc bodies and `python -c` programs.
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2\s*(?:\n|$)", re.S)
+PYTHON_C = re.compile(r"\bpython[\d.]*\s+(?:-\w+\s+)*-c\s+(['\"])(.*?)(?<!\\)\1", re.S)
+WRITES = re.compile(r">|\btee\b|\bsed\b[^|;&]*\s-i|\b(?:mv|cp|rm|ln|truncate|perl|python[\d.]*|awk)\b")
+SETTINGS_ASK = ("dsguard: this changes dsguard's settings for the project, which can switch checks off; "
+                "a person approves it")
+
+
+def _settings_edit(rel: str, content: str) -> bool:
+    """A write to dsguard's own config: dsguard.toml, or pyproject.toml's [tool.dsguard]."""
+    name = Path(rel).name
+    return name == "dsguard.toml" or (name == "pyproject.toml" and "dsguard" in content)
+
+
+def _shell_payloads(command: str) -> str:
+    return "\n".join([m.group(3) for m in HEREDOC.finditer(command)] + [m.group(2) for m in PYTHON_C.finditer(command)])
 
 
 def decide(payload: dict) -> tuple[str, str] | None:
@@ -39,6 +55,15 @@ def decide(payload: dict) -> tuple[str, str] | None:
         hosts = [h for h in gateway.URL_RE.findall(command) if gateway.host_status(h, gw) == "banned"]
         if hosts:
             return "deny", f"dsguard: '{hosts[0]}' is a direct LLM provider endpoint; go through the LLM gateway."
+        # Code written by the shell gets the same checks as code written with Write/Edit.
+        payload = _shell_payloads(command)
+        problems = [f"line {line}: {msg}" for _, sev, line, msg in gateway.scan_python_fragment(payload, gw)
+                    if sev == "block"] if payload else []
+        problems += [f"{rule} {detail}" for rule, sev, _, detail in secrets.scan_text(command) if sev == "block"]
+        if problems:
+            return "deny", "dsguard blocked this command:\n- " + "\n- ".join(problems[:10])
+        if ("dsguard.toml" in command or "tool.dsguard" in command) and WRITES.search(command):
+            return "ask", SETTINGS_ASK
         if config["hooks"]["ask_on_recursive_rm"] and RECURSIVE_RM.search(command):
             return "ask", "dsguard: recursive delete. Cleanup should go through `dsguard apply-cleanup` (reversible)."
         return None
@@ -74,6 +99,8 @@ def decide(payload: dict) -> tuple[str, str] | None:
             problems.append("this is a credential file; keep it out of the project and load secrets from the environment")
     if problems:
         return "deny", "dsguard blocked this edit:\n- " + "\n- ".join(problems[:10])
+    if _settings_edit(rel, content):
+        return "ask", SETTINGS_ASK
     return None
 
 

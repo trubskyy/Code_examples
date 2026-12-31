@@ -66,7 +66,9 @@ exempt_branches = []
 
 [daybook]
 # Start-of-day / end-of-day skills. They work in every project; settings here apply to all of
-# them, and a project's own dsguard.toml can override any key (e.g. push, test_command).
+# them, and a project's own dsguard.toml can override most keys (e.g. push, test_command). Keys that
+# switch a guard off (core.USER_ONLY: review-loop limits and enforcement, block_families, ...)
+# can only be set here, in your user config.
 location = "ask"            # where each project's journal lives: repo | home | ask (once per project)
 dir = "docs/journal"        # in-repo location (location = repo)
 home_dir = "~/.claude/journal"   # private journals (its own git repo) + projects.json registry
