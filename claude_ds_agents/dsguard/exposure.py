@@ -6,7 +6,8 @@ import ast
 import re
 from pathlib import PurePosixPath
 
-from .core import CheckResult, Context, call_name, cell_text, const_str, kwarg, match_any, notebook_cells, python_sources
+from .core import (CheckResult, Context, call_name, cell_text, const_str, kwarg, match_any, notebook_cells, python_sources,
+                   relaxed_note)
 
 EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 SSN = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
@@ -89,6 +90,8 @@ def run(ctx: Context) -> CheckResult:
     result = CheckResult("exposure")
     cfg = ctx.config["exposure"]
     allow_domains = cfg["pii_email_allow_domains"]
+    result.notes += [n for n in (relaxed_note(ctx.config, "exposure"),) if n]
+    scanned = []
     for rel in ctx.files:
         suffix = PurePosixPath(rel).suffix.lower()
         tracked = ctx.tracked is not None and rel in ctx.tracked
@@ -101,10 +104,16 @@ def run(ctx: Context) -> CheckResult:
             result.add("model-artifact", "warn" if tracked else "info", rel,
                        f"model/array artifact ({mb:.1f} MB) {'committed' if tracked else 'not gitignored'}; use a model registry")
         if suffix == ".ipynb":
+            scanned.append(rel)
             text = ctx.read(rel)
             if text:
                 _notebook(ctx, rel, text, result, allow_domains)
+            elif rel in ctx.oversized:
+                # Size usually comes from saved outputs: the case the scan exists for.
+                result.add("notebook-not-scanned", "warn", rel,
+                           f"{mb:.1f} MB notebook too large to scan; it most likely holds saved outputs (nbstripout)")
         elif suffix in PII_TEXT_EXTS:
+            scanned.append(rel)
             text = ctx.read(rel)
             if text:
                 hits = pii_hits(text, allow_domains)
@@ -115,4 +124,7 @@ def run(ctx: Context) -> CheckResult:
     for src in python_sources(ctx):
         if src.tree:
             _network(src, result)
+    skipped = ctx.skipped_note(scanned)
+    if skipped:
+        result.notes.append(skipped.replace("NOT scanned", "PII NOT scanned"))
     return result

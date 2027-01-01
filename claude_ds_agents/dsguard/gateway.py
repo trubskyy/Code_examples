@@ -6,7 +6,7 @@ import ast
 import re
 from fnmatch import fnmatch
 
-from .core import CheckResult, Context, call_name, const_str, match_any, python_sources
+from .core import CheckResult, Context, call_name, const_str, match_any, python_sources, relaxed_note
 
 URL_RE = re.compile(r"https?://([A-Za-z0-9.\-]+)")
 IMPORT_LINE_RE = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))", re.M)
@@ -138,6 +138,7 @@ def run(ctx: Context) -> CheckResult:
     if cfg["mode"] != "ban" and not cfg["allowed_hosts"]:
         result.notes.append("llm_gateway.allowed_hosts is empty; client base_url checks cannot pass")
     in_scope = [f for f in ctx.files if not match_any(f, cfg["exempt_paths"])]
+    result.notes += [n for n in (relaxed_note(ctx.config, "llm_gateway"),) if n]
 
     for src in python_sources(ctx, in_scope):
         hits = scan_python_tree(src.tree, cfg) if src.tree else scan_python_fragment(src.source, cfg)
@@ -155,4 +156,7 @@ def run(ctx: Context) -> CheckResult:
             hits += _manifest_hits(text, cfg)
         for rule, severity, line, message in hits:
             result.add(rule, severity, rel, message, line)
+    skipped = ctx.skipped_note(in_scope)
+    if skipped:
+        result.notes.append(skipped)
     return result

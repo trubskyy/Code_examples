@@ -30,7 +30,9 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import is_binary_target, load_table, md_table, out_dir, psi, score, to_jsonable, write_report  # noqa: E402
+from common import (  # noqa: E402
+    is_binary_target, load_table, md_table, out_dir, project_state_dir, psi, score, to_jsonable, write_report,
+)
 
 DEFAULT_THRESHOLDS = {
     "psi_moderate": 0.1, "psi_major": 0.25,
@@ -304,7 +306,7 @@ def main(argv=None) -> int:
     directory = out_dir(args.out, "drift")
     json_path, md_path = write_report(directory, "drift", result, markdown(result, args))
 
-    history = Path(args.history or ".dsguard/drift/history.jsonl")
+    history = Path(args.history) if args.history else project_state_dir() / "drift" / "history.jsonl"
     history.parent.mkdir(parents=True, exist_ok=True)
     perf = result["performance"] or {}
     entry = {"run_at": datetime.now().isoformat(timespec="seconds"), "status": result["status"],

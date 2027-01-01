@@ -36,7 +36,10 @@ FRAMEWORK_MODULES = (("lightgbm", "lightgbm"), ("xgboost", "xgboost"), ("sklearn
                      ("torch", "torch"), ("catboost", "catboost"), ("statsmodels", "statsmodels"))
 
 
-def _pickle_globals(data: bytes, limit: int = 200_000) -> list[str]:
+PICKLE_SCAN_BYTES = 200_000  # class references sit at the start of a pickle stream
+
+
+def _pickle_globals(data: bytes, limit: int = PICKLE_SCAN_BYTES) -> list[str]:
     """Module.attr names referenced by a pickle stream, read with pickletools (no code runs)."""
     names, strings = [], []
     try:
@@ -65,12 +68,17 @@ def identify(path: Path) -> dict:
     """Describe a model file from its bytes only."""
     info = {"path": str(path), "size_mb": round(path.stat().st_size / 1e6, 3), "framework": "unknown",
             "format": path.suffix.lstrip(".") or "?", "needs": [], "detail": ""}
-    head = path.read_bytes()[:4096]
+    with path.open("rb") as fh:  # read only what is inspected: model files can be many GB
+        head = fh.read(4096)
     suffix = path.suffix.lower()
     if zipfile.is_zipfile(path) and suffix in (".pt", ".pth", ".ckpt", ".bin"):
         with zipfile.ZipFile(path) as zf:
             pkl = next((n for n in zf.namelist() if n.endswith("data.pkl")), None)
-            names = _pickle_globals(zf.read(pkl)) if pkl else []
+            if pkl:
+                with zf.open(pkl) as fh:
+                    names = _pickle_globals(fh.read(PICKLE_SCAN_BYTES))
+            else:
+                names = []
         custom = sorted({n.rsplit(".", 1)[0] for n in names
                          if not n.startswith(("torch", "collections", "numpy", "builtins", "_codecs", "pytorch_lightning", "lightning"))})
         info["framework"] = "torch"
@@ -82,7 +90,8 @@ def identify(path: Path) -> dict:
             info.update(format="torch-checkpoint" if lightning else "torch-state-dict", needs=["--model-class"],
                         detail="weights only; the model class must come from the project code")
     elif suffix in (".pkl", ".pickle", ".joblib") or head[:1] == b"\x80":
-        names = _pickle_globals(path.read_bytes())
+        with path.open("rb") as fh:
+            names = _pickle_globals(fh.read(PICKLE_SCAN_BYTES))
         info.update(format="pickle", needs=["--trust-pickle"])
         if names:
             info["framework"] = _framework_from_globals(names)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import copy
 import json
 import os
@@ -134,9 +135,20 @@ DEFAULTS: dict = {
 }
 
 
-# Only ~/.claude/dsguard.toml may set these: they name a program to run or a place to write
-# outside the project, and a project's own config comes with whatever repository was cloned.
-USER_ONLY = {"licenses": ("python",), "daybook": ("home_dir",)}
+# Only ~/.claude/dsguard.toml may set these. A project's own config comes with whatever
+# repository was cloned, and the model being guarded can edit it, so it must not be able to name
+# a program to run or a place to write outside the project, or to switch a guard off.
+USER_ONLY = {
+    "licenses": ("python", "block_families"),
+    "daybook": ("home_dir",),
+    "secrets": ("scan_history",),
+    "hooks": ("ask_on_recursive_rm",),
+    "review_loop": ("reviewer_model", "max_rounds", "block_on", "enforce_on_push", "exempt_branches"),
+}
+# Project settings that relax a check. Allowed (a repo may hold its own gateway client), but each
+# check says so in its notes, and the edit hook asks before a config file that sets them changes.
+RELAXING = {"llm_gateway": ("exempt_paths", "allowed_hosts"), "secrets": ("allow_paths",),
+            "exposure": ("allowed_data_paths",), "licenses": ("exceptions",)}
 
 
 def _project_layer(layer: dict) -> dict:
@@ -169,11 +181,21 @@ def load_config(root: Path) -> dict:
             tool = tomllib.loads(pyproject.read_text()).get("tool", {})
         except tomllib.TOMLDecodeError:
             tool = {}
-        _deep_merge(config, _project_layer(tool.get("dsguard", {})))
+        _deep_merge(config, _record_relaxations(config, _project_layer(tool.get("dsguard", {}))))
     local = root / "dsguard.toml"
     if local.is_file():
-        _deep_merge(config, _project_layer(tomllib.loads(local.read_text())))
+        _deep_merge(config, _record_relaxations(config, _project_layer(tomllib.loads(local.read_text()))))
     return config
+
+
+def _record_relaxations(config: dict, layer: dict) -> dict:
+    """Note the RELAXING keys a project layer sets, so checks can name them (user policy isn't noted)."""
+    found = config.setdefault("_project_relaxations", {})
+    for section, keys in RELAXING.items():
+        for key in keys:
+            if isinstance(layer.get(section), dict) and layer[section].get(key):
+                found.setdefault(section, {})[key] = layer[section][key]
+    return layer
 
 
 def match_any(rel: str, patterns: list[str]) -> bool:
@@ -261,6 +283,20 @@ def ensure_state_dir(root: Path) -> Path:
     return state
 
 
+def project_state_dir(start: Path | None = None) -> Path:
+    """The project's .dsguard folder (found from start or the current folder), checked for symlinks."""
+    return ensure_state_dir(find_root((start or Path.cwd()).resolve()))
+
+
+def user_cache_dir(root: Path, name: str) -> Path:
+    """A per-project cache under ~/.claude, out of the repository's reach: a clone can't ship one."""
+    root = root.resolve()
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", root.name) + "-" + hashlib.sha1(str(root).encode()).hexdigest()[:8]
+    path = Path.home() / ".claude" / "ds-cache" / slug / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 @dataclass
 class Finding:
     rule: str
@@ -311,7 +347,9 @@ class Context:
     files: list[str]       # in scope for this run
     all_files: list[str]   # whole project, for cross-file analysis
     tracked: set[str] | None
+    scope: str = "all"     # all | staged | changed: since <ref>
     _text: dict = field(default_factory=dict, repr=False)
+    oversized: set[str] = field(default_factory=set, repr=False)
 
     def size(self, rel: str) -> int:
         try:
@@ -324,7 +362,9 @@ class Context:
         if rel not in self._text:
             text = None
             path = self.root / rel
-            if self.size(rel) <= MAX_SCAN_BYTES:
+            if self.size(rel) > MAX_SCAN_BYTES:
+                self.oversized.add(rel)
+            else:
                 try:
                     raw = path.read_bytes()
                 except OSError:
@@ -333,6 +373,38 @@ class Context:
                     text = raw.decode("utf-8", errors="replace")
             self._text[rel] = text
         return self._text[rel]
+
+    def skipped_note(self, files: list[str]) -> str | None:
+        """'Not scanned' note for files this check skipped for size: skipped is never passed."""
+        big = sorted(f for f in files if f in self.oversized)
+        if not big:
+            return None
+        shown = ", ".join(big[:5]) + (f" and {len(big) - 5} more" if len(big) > 5 else "")
+        return f"NOT scanned, over {MAX_SCAN_BYTES // 1_000_000} MB: {shown}"
+
+
+def relaxed_note(config: dict, section: str) -> str | None:
+    """Say when the project's own config exempts paths or hosts from this check, so it is visible."""
+    relaxed = config.get("_project_relaxations", {}).get(section, {})
+    parts = [f"{key} = {value}" for key, value in relaxed.items()]
+    return f"project config relaxes this check: {'; '.join(parts)}" if parts else None
+
+
+def _scope_paths(root: Path, paths: list[str]) -> list[str]:
+    """--paths as repo-relative posix prefixes: './src', 'src/' and paths given from a subfolder."""
+    out = []
+    for p in paths:
+        full = Path(p).expanduser()
+        if not full.is_absolute():
+            # From the current folder, as a shell user means it; repo-relative as a fallback (--root elsewhere).
+            full = Path.cwd() / full if (Path.cwd() / full).exists() or not (root / full).exists() else root / full
+        full = full.resolve()
+        try:
+            rel = full.relative_to(root).as_posix()
+        except ValueError:
+            raise SystemExit(f"dsguard: --paths {p!r} is outside the project {root}") from None
+        out.append("" if rel == "." else rel)
+    return out
 
 
 def build_context(
@@ -348,9 +420,15 @@ def build_context(
         scope = staged_files(root)
         files = [f for f in all_files if f in scope]
     if paths:
-        prefixes = [p.rstrip("/") for p in paths]
-        files = [f for f in files if any(f == p or f.startswith(p + "/") for p in prefixes)]
-    return Context(root, load_config(root), files, all_files, tracked_files(root))
+        prefixes = _scope_paths(root, paths)
+        unmatched = [p for p, pre in zip(paths, prefixes, strict=True)
+                     if pre and not any(f == pre or f.startswith(pre + "/") for f in all_files)]
+        if unmatched:
+            # A path that matches nothing would otherwise check zero files and report OK.
+            raise SystemExit(f"dsguard: --paths matches no project files: {', '.join(unmatched)}")
+        files = [f for f in files if any(not pre or f == pre or f.startswith(pre + "/") for pre in prefixes)]
+    scope = f"changed since {changed_since}" if changed_since else "staged" if staged else "all"
+    return Context(root, load_config(root), files, all_files, tracked_files(root), scope)
 
 
 @dataclass

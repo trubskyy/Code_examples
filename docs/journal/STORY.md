@@ -195,3 +195,37 @@ which the referee read as "the author hasn't answered", so the loop would have s
 Fable and Opus as the reviewer depending on what the work gateway offers; make the installer
 Windows-ready.
 
+
+## 2026-12-31 (Thu)
+
+A full review of the toolkit turned up 17 problems that mattered, and all are fixed with a
+regression test each. The most serious: a project's own `dsguard.toml`, which a cloned repo
+or the guarded model itself can write, could switch the guards off. Keys that disable a guard
+are now user-config only, a relaxed check says so in every report, and the edit hook asks a
+person before dsguard's settings change. The hook also checks code written through the shell
+now (heredocs, `python -c`).
+
+The review-loop referee had two rule bugs:
+- **One rejected dispute escalated** as "no progress", so the documented "rejected twice" rule
+  never got a chance. It no longer does.
+- **The round limit was skipped** when only minor findings remained, so the loop could run
+  forever.
+
+The loop now also pins its test command when it starts.
+
+Elsewhere:
+- **Commit gate.** It no longer scans the whole git history on every commit; an old leak is a
+  warning to rotate the key.
+- **`--paths ./src`.** Such a path, or one given from a subfolder, used to check zero files and
+  report OK.
+- **Large files.** Files over 2 MB are now reported as not scanned instead of silently skipped.
+- **`verify-docs-only`.** It refuses changes to files it can't parse.
+- **Drift monitor.** It no longer crashes when a column changes type.
+- **Facts verifier.** It now catches invented four-digit counts and wrong signs, and accepts
+  facts written with units.
+- **Harness scripts.** Their output goes through the symlink-checked `.dsguard`, and the LLM
+  cache moved to `~/.claude` so a repo can't ship fake cached answers.
+- **Large-file reads.** `day status` and the model scanner no longer read multi-GB files.
+
+**Next:** a cleanup pass for smaller efficiency and duplication issues if wanted; then the
+Windows-ready installer.

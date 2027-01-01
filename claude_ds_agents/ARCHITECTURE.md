@@ -133,7 +133,7 @@ The same picture as text:
 
 | Component | Trigger | Decision |
 |---|---|---|
-| `hooks/pretooluse_guard.py` | Claude Code `PreToolUse` on `Write\|Edit\|MultiEdit\|NotebookEdit\|Bash` | **deny**: new content imports a provider SDK, references a provider host, or contains a high-confidence secret; a Bash command calls a provider host. **ask**: recursive `rm`. Otherwise silent. |
+| `hooks/pretooluse_guard.py` | Claude Code `PreToolUse` on `Write\|Edit\|MultiEdit\|NotebookEdit\|Bash` | **deny**: new content imports a provider SDK, references a provider host, or contains a high-confidence secret; the same for code a Bash command writes (heredoc bodies, `python -c`), a literal secret in a command, or a call to a provider host. **ask**: recursive `rm`, and any change to dsguard's own settings. Otherwise silent. |
 | `git-hooks/global/` (opt-in, `install.py --git-hooks`) | any git hook in **any repo**, via global `core.hooksPath` | `_dispatch`: on pre-commit, `dsguard run commit --staged` (only exit code 10, a real block, fails the commit; a missing or broken toolkit warns); on pre-push, `dsguard loop check-push --refs-stdin` (judges every ref being pushed; blocks only when `enforce_on_push` is on); then it **always runs the repo's own `.git/hooks/<name>`**, so pre-commit framework, Git LFS and custom hooks keep working. Opt-outs: `git config ds.guard false`, `DSGUARD_SKIP=1`. Server hooks are forwarded too; without a repo hook, `push-to-checkout` reproduces git's default and `proc-receive` fails. Never installed over a `core.hooksPath` from system or global config or their includes. |
 | `git-hooks/pre-commit` | `git commit` in a repo it's linked into | Same gate, per repo, for machines where the global setting is taken |
 | `claude/CLAUDE-block.md` | every Claude Code session | Installed as a marked block in `~/.claude/CLAUDE.md`: tells Claude in any project that the toolkit exists, which agent fits which job, to gate commits, and to read the project's story |
@@ -151,7 +151,8 @@ dsguard/
                Context (cached reads), Python and notebook source iteration, AST helpers
   cli.py       `run` / `verify-docs-only` / `suggest-gateway` / `day` / `projects` / `loop` / `apply-cleanup` / `restore-cleanup`
   gateway.py   provider imports, hosts, key env vars, client base_url (ban or require mode)
-  secrets.py   token patterns, entropy-checked assignments, credential files, gitleaks
+  secrets.py   token patterns, entropy-checked assignments, credential files, gitleaks (full
+               runs only; a leak found only in history is a warning: rotate it, it can't block a commit)
   exposure.py  data/model files in git, notebook outputs, PII (email/SSN/Luhn cards), network binds
   pysec.py     unsafe deserialization, eval, shell injection, TLS off, trust_remote_code; bandit
   licenses.py  installed-package licenses → always-free vs potential-issues by family
@@ -193,7 +194,7 @@ A crash in one check is caught and reported as that check's `error`; the other c
 | `model_loader.py` | model files or a factory function | `scan` listing / `inspect` JSON; library `load_model()` | 0 |
 | `model_diagnostics.py` | eval table (target, prediction, features, segments, time) ± model | `diagnostics/<ts>/diagnostics.{json,md}`, plots | 0 |
 | `leakage_check.py` | train/test tables | `leakage/<ts>/leakage.{json,md}` | 1 on HIGH |
-| `llm_eval.py` | golden JSONL + `module:function` | `evals/<name>.{json,md}`, `evals/last.json`, `llm_cache/` | 1 on any pass→fail regression |
+| `llm_eval.py` | golden JSONL + `module:function` | `evals/<name>.{json,md}`, `evals/last.json`; response cache in `~/.claude/ds-cache/<project>/llm_cache` (a repo can't ship one) | 1 on any pass→fail regression |
 | `drift_monitor.py` | reference + current tables, or `monitor.toml` | `drift/<ts>/drift.{json,md}`, `drift/history.jsonl` | 1 on ALERT |
 | `facts.py` | report JSONs → ledger; summary MD → verify/render | `summaries/facts.{json,md}`, final summary | 1 if unverified |
 
@@ -380,6 +381,23 @@ dsguard/core.py DEFAULTS  <  ~/.claude/dsguard.toml  <  [tool.dsguard] in pyproj
 | `[sql]` | `dialect = "tsql"`, `partitioned_tables` (table → filter column) | `/ds-setup` |
 | `[code]`, `[docs]`, `[cleanup]`, `[hooks]` | thresholds and toggles | defaults |
 
+**Settings a project can't change.** A project's config arrives with whatever repository was
+cloned, and the model being guarded can edit it. So only `~/.claude/dsguard.toml` sets the keys in
+`core.USER_ONLY`:
+- the license interpreter and `block_families`;
+- the journal home;
+- `secrets.scan_history` and `hooks.ask_on_recursive_rm`;
+- the review loop's reviewer model, round limit, blocking severities, push enforcement and exempt branches.
+
+Projects may still relax some checks, since a repo can hold its own gateway client:
+`llm_gateway.exempt_paths` / `allowed_hosts`, `secrets.allow_paths`, `exposure.allowed_data_paths`
+and `licenses.exceptions` (`core.RELAXING`). Two things keep that visible:
+- every check that is relaxed says so in its notes;
+- the edit hook **asks a person** before any write to `dsguard.toml` or pyproject's `[tool.dsguard]`,
+  whether by a file tool or the shell.
+
+The review loop pins its test command when it starts, so a mid-loop config edit can't swap the tests.
+
 `drift_monitor.py` has its own per-model `monitor.toml` (data paths, columns, thresholds).
 
 ## 7. State and files
@@ -405,7 +423,7 @@ dsguard/core.py DEFAULTS  <  ~/.claude/dsguard.toml  <  [tool.dsguard] in pyproj
 
 <project>/.dsguard/                          self-ignoring (contains .gitignore "*")
   reports/      dsguard runs, premerge/audit reports
-  diagnostics/  leakage/  drift/ (+ history.jsonl)  evals/ (+ last.json)  llm_cache/
+  diagnostics/  leakage/  drift/ (+ history.jsonl)  evals/ (+ last.json)
   summaries/    facts ledger, drafts, final summaries
   scratch/      agent helper scripts and extracts
   trash/<ts>/   reversible cleanup
@@ -423,13 +441,14 @@ dsguard/core.py DEFAULTS  <  ~/.claude/dsguard.toml  <  [tool.dsguard] in pyproj
 | Invented numbers | `facts.py verify` must pass before `render` |
 | A reviewer that rubber-stamps, or an author that games the reviewer | The reviewer runs in a fresh context on a stronger model and sees only the code and the replies; a script, not either model, decides DONE; ping-pong, stalemates and repeated disputes escalate to a person; merging stays a human decision |
 | Documentation edits change behavior | `verify-docs-only` compares docstring-free ASTs |
-| A missing tool looks like a pass | `skipped` status and "Not covered" sections |
-| Checking an untrusted repo runs its code | `dsguard run` executes nothing from the project: venv metadata is read, pip-audit gets only pins, sqlfluff gets no project config or templating; `licenses.python` and `daybook.home_dir` are user-config only; state is never written through symlinks |
+| A missing tool looks like a pass | `skipped` status and "Not covered" sections; files over 2 MB are listed as "NOT scanned", and an oversized notebook is reported |
+| The guarded model relaxes its own guards | Guard-off keys are user-config only; relaxing keys are noted in every report, and the hook asks a person before dsguard's settings change |
+| Checking an untrusted repo runs its code | `dsguard run` executes nothing from the project: venv metadata is read, pip-audit gets only pins, sqlfluff gets no project config or templating; `licenses.python` and `daybook.home_dir` are user-config only; state is never written through symlinks, by dsguard or the harness scripts |
 | A broken hook blocks work | Fails open with a visible warning that nothing is being checked |
 
 ## 9. Testing
 
-`tests/` has 94 tests. The model-loader framework tests pass with sklearn, LightGBM and
+`tests/` has 408 tests (404 run here; the 4 framework tests need the libraries). The model-loader framework tests pass with sklearn, LightGBM and
 XGBoost installed and skip without them; the PyTorch test skips without torch. They cover:
 - every dsguard check, using planted positives and clean negatives;
 - verify-docs-only and the cleanup apply/restore round trip;

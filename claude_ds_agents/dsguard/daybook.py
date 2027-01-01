@@ -43,7 +43,7 @@ try:
 except ImportError:  # no flock on Windows; the replace below is still atomic
     fcntl = None
 
-from .core import discover_files, git, load_config
+from .core import DEFAULTS, MAX_SCAN_BYTES, discover_files, git, load_config
 
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 CHECKBOX = re.compile(r"^\s*[-*]\s+\[( |x|X)\]\s+(.*)$")
@@ -61,6 +61,8 @@ the `ds-end-day` skill from commits, the day's plan and the conversation; edit f
 
 _Refreshed each week by the end-of-day review._
 """
+# Data and model files are never source code: the TODO scan skips them unread.
+DATA_SUFFIXES = frozenset(DEFAULTS["exposure"]["data_extensions"] + DEFAULTS["exposure"]["model_extensions"])
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -257,9 +259,11 @@ def todo_markers(root: Path, files: list[str], markers: list[str], skip: tuple =
     pattern = re.compile(rf"(?:#|//|--|/\*|<!--)\s*({'|'.join(map(re.escape, markers))})\b[:\s-]*(.*)")
     found = []
     for rel in files:
-        if rel.endswith((".md", ".ipynb")) or rel.startswith(skip):
+        if rel.endswith((".md", ".ipynb")) or rel.startswith(skip) or PurePosixPath(rel).suffix.lower() in DATA_SUFFIXES:
             continue
         try:
+            if (root / rel).stat().st_size > MAX_SCAN_BYTES:  # data dumps, not code: don't read GBs per status
+                continue
             text = (root / rel).read_text(errors="replace")
         except (OSError, UnicodeDecodeError):
             continue

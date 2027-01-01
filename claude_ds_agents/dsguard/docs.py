@@ -153,6 +153,10 @@ def verify_docs_only(ctx: Context, ref: str = "HEAD") -> CheckResult:
             result.add("new-code-file", "block", rel, "new code file; a docs pass must not add code")
         elif after is None:
             result.add("file-deleted", "block", rel, "file deleted during a docs pass")
+        elif rel.endswith(".py") and (parse(before) is None or parse(after) is None):
+            # No syntax tree, no proof: two unparseable versions would otherwise compare equal (None == None).
+            if before != after:
+                result.add("cannot-verify", "block", rel, "file does not parse, so a docs-only change can't be proven")
         elif _code_signature(rel, before) != _code_signature(rel, after):
             result.add("behavior-change", "block", rel, "code changed beyond docstrings and comments")
     result.notes.append(f"checked {len(changed)} changed file(s) against {ref}")

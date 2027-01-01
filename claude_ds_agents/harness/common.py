@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from dsguard.core import project_state_dir  # noqa: E402  (stdlib only)
 
 TIME_UNITS = {"D": "day", "W": "week", "MS": "month"}
 
@@ -34,11 +38,9 @@ def load_table(path: str) -> pd.DataFrame:
 
 
 def out_dir(base: str | None, kind: str) -> Path:
-    path = Path(base) if base else Path(".dsguard") / kind / datetime.now().strftime("%Y%m%d-%H%M%S")
+    """--out if given, else <project>/.dsguard/<kind>/<timestamp> (symlink-checked, self-ignoring)."""
+    path = Path(base) if base else project_state_dir() / kind / datetime.now().strftime("%Y%m%d-%H%M%S")
     path.mkdir(parents=True, exist_ok=True)
-    state = Path(".dsguard")
-    if state.is_dir() and not (state / ".gitignore").exists():
-        (state / ".gitignore").write_text("*\n")
     return path
 
 
@@ -158,7 +160,9 @@ def psi(expected: pd.Series, actual: pd.Series, bins: int = 10) -> float:
     expected, actual = expected.dropna(), actual.dropna()
     if expected.empty or actual.empty:
         return float("nan")
-    if pd.api.types.is_numeric_dtype(expected) and expected.nunique() > bins:
+    both_numeric = all(pd.api.types.is_numeric_dtype(x) and not pd.api.types.is_bool_dtype(x) for x in (expected, actual))
+    # Numeric bins only when both sides are numbers: a column whose type changed is compared as categories.
+    if both_numeric and expected.nunique() > bins:
         edges = np.unique(np.quantile(expected, np.linspace(0, 1, bins + 1)))
         edges[0], edges[-1] = -np.inf, np.inf
         e = pd.cut(expected, edges).value_counts(normalize=True, sort=False)
